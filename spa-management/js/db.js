@@ -632,8 +632,8 @@ const DB = {
 
     // ---------- Seed Data ----------
     async seedData() {
-        const count = await db.customers.count();
-        if (count > 0) return; // Already seeded
+        const seededSetting = await db.settings.where('key').equals('seeded').first();
+        if (seededSetting) return; // Already seeded
 
         // Add customers
         for (const c of sampleData.customers) {

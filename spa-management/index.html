@@ -7,6 +7,7 @@
     <title>Labonita Beauty</title>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <style>
         * {
             margin: 0;
@@ -34,6 +35,7 @@
             position: fixed;
             height: 100vh;
             z-index: 100;
+            transition: width 0.2s;
         }
 
         .sidebar-header {
@@ -107,9 +109,20 @@
             margin-left: auto;
         }
 
+        .hamburger {
+            display: none;
+            background: none;
+            border: none;
+            font-size: 1.4rem;
+            color: #475569;
+            cursor: pointer;
+            padding: 4px;
+        }
+
         .main {
             flex: 1;
             margin-left: 260px;
+            transition: margin-left 0.2s;
         }
 
         .topbar {
@@ -122,6 +135,12 @@
             padding: 14px 32px;
             background: white;
             border-bottom: 1px solid #e2e8f0;
+        }
+
+        .topbar-left {
+            display: flex;
+            align-items: center;
+            gap: 12px;
         }
 
         .page-title {
@@ -496,6 +515,10 @@
         }
 
         @media (max-width:768px) {
+            .hamburger {
+                display: block;
+            }
+
             .sidebar {
                 width: 0;
                 overflow: hidden;
@@ -542,6 +565,8 @@
                         Khách hàng <span class="nav-badge" id="cCount">0</span></a></div>
                 <div class="nav-item" data-page="services"><a onclick="go('services')"><i
                             class="fas fa-concierge-bell"></i> Dịch vụ</a></div>
+                <div class="nav-item" data-page="employees"><a onclick="go('employees')"><i class="fas fa-user-tie"></i>
+                        Nhân viên</a></div>
                 <div class="nav-item" data-page="history"><a onclick="go('history')"><i class="fas fa-history"></i> Lịch
                         sử</a></div>
                 <div class="nav-item" data-page="appointments"><a onclick="go('appointments')"><i
@@ -560,15 +585,23 @@
         </div>
         <div class="main">
             <div class="topbar">
-                <div>
-                    <div class="page-title" id="pgTitle">Tổng quan</div>
-                    <div class="page-subtitle" id="pgSub">Labonita Beauty</div>
+                <div class="topbar-left">
+                    <button class="hamburger" onclick="toggleSidebar()"><i class="fas fa-bars"></i></button>
+                    <div>
+                        <div class="page-title" id="pgTitle">Tổng quan</div>
+                        <div class="page-subtitle" id="pgSub">Labonita Beauty</div>
+                    </div>
                 </div>
-                <div class="search-box"
-                    style="display:flex;align-items:center;gap:8px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 14px;">
-                    <i class="fas fa-search" style="color:#94a3b8"></i><input type="text" placeholder="Tìm SĐT..."
-                        id="searchPhone"
-                        style="border:none;background:transparent;outline:none;font-size:0.88rem;min-width:200px">
+                <div style="display:flex;align-items:center;">
+                    <div id="cloudStatus" onclick="openCloudModal()" style="cursor:pointer;display:none;align-items:center;gap:6px;font-size:0.82rem;padding:6px 12px;border-radius:20px;font-weight:600;margin-right:12px;">
+                        <i class="fas fa-cloud"></i> <span>Chưa kết nối Cloud</span>
+                    </div>
+                    <div class="search-box"
+                        style="display:flex;align-items:center;gap:8px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 14px;">
+                        <i class="fas fa-search" style="color:#94a3b8"></i><input type="text" placeholder="Tìm SĐT..."
+                            id="searchPhone"
+                            style="border:none;background:transparent;outline:none;font-size:0.88rem;min-width:200px">
+                    </div>
                 </div>
             </div>
             <div class="content" id="pageContent"></div>
@@ -595,18 +628,246 @@
         @keyframes spin {
             to {
                 transform: rotate(360deg);
-            }
-        }
-    </style>
-
     <!-- FILE INPUT CHO RESTORE -->
     <input type="file" id="restoreFile" accept=".json" style="display:none" onchange="handleRestoreFile(event)">
 
     <script>
-        // === DATABASE (localStorage) ===
+        // === DATABASE (localStorage + Supabase Cloud) ===
+        let supabaseClient = null;
+        let realtimeChannel = null;
+
         function load(key) { try { const d = localStorage.getItem('lb_' + key); return d ? JSON.parse(d) : []; } catch (e) { return []; } }
-        function save(key, data) { localStorage.setItem('lb_' + key, JSON.stringify(data)); }
-        function genId(arr) { return arr.length > 0 ? Math.max(...arr.map(x => x.id || 0)) + 1 : 1; }
+        function save(key, data) { 
+            localStorage.setItem('lb_' + key, JSON.stringify(data)); 
+            if (localStorage.getItem('lb_cloud_enabled') === 'true' && supabaseClient) {
+                const nowTime = new Date().toISOString();
+                localStorage.setItem('lb_sync_time_' + key, nowTime);
+                supabaseClient.from('spa_data').upsert({
+                    key: key,
+                    value: data,
+                    updated_at: nowTime
+                }).catch(err => {
+                    console.error('Lỗi đồng bộ lên Cloud cho ' + key + ':', err);
+                    updateCloudStatus('error', 'Lỗi đồng bộ');
+                });
+            }
+        }
+
+        async function initSupabase() {
+            const enabled = localStorage.getItem('lb_cloud_enabled') === 'true';
+            const url = localStorage.getItem('lb_supabase_url');
+            const key = localStorage.getItem('lb_supabase_key');
+
+            if (!enabled || !url || !key) {
+                updateCloudStatus('disabled');
+                return;
+            }
+
+            if (typeof supabase === 'undefined') {
+                updateCloudStatus('error', 'Lỗi tải thư viện Cloud');
+                return;
+            }
+
+            updateCloudStatus('connecting');
+
+            try {
+                supabaseClient = supabase.createClient(url, key);
+                const { data, error } = await supabaseClient.from('spa_data').select('key, updated_at').limit(1);
+                if (error) throw error;
+
+                updateCloudStatus('connected');
+                await syncDownAll();
+                subscribeToChanges();
+            } catch (e) {
+                console.error(e);
+                updateCloudStatus('error', 'Không thể kết nối Cloud');
+            }
+        }
+
+        async function syncDownAll() {
+            if (!supabaseClient) return;
+            try {
+                const { data, error } = await supabaseClient.from('spa_data').select('*');
+                if (error) throw error;
+                
+                let needRefresh = false;
+                data.forEach(row => {
+                    const key = row.key;
+                    const cloudValue = row.value;
+                    const cloudUpdated = row.updated_at;
+                    const localUpdated = localStorage.getItem('lb_sync_time_' + key);
+                    
+                    if (!localUpdated || new Date(cloudUpdated) > new Date(localUpdated)) {
+                        localStorage.setItem('lb_' + key, JSON.stringify(cloudValue));
+                        localStorage.setItem('lb_sync_time_' + key, cloudUpdated);
+                        needRefresh = true;
+                    }
+                });
+                
+                if (needRefresh) {
+                    const activePage = document.querySelector('.nav-item.active');
+                    if (activePage) go(activePage.dataset.page);
+                }
+            } catch (e) {
+                console.error('Lỗi đồng bộ từ Cloud xuống:', e);
+            }
+        }
+
+        async function syncUpAll() {
+            if (!supabaseClient) return;
+            showLoading();
+            try {
+                const keys = ['customers', 'services', 'history', 'sessionLogs', 'appointments'];
+                const nowTime = new Date().toISOString();
+                
+                for (const key of keys) {
+                    const localData = load(key);
+                    const { error } = await supabaseClient.from('spa_data').upsert({
+                        key: key,
+                        value: localData,
+                        updated_at: nowTime
+                    });
+                    if (error) throw error;
+                    localStorage.setItem('lb_sync_time_' + key, nowTime);
+                }
+                toast('Đã tải dữ liệu máy lên Cloud!');
+                updateCloudStatus('connected');
+            } catch (e) {
+                console.error(e);
+                toast('Lỗi khi tải dữ liệu lên Cloud!', 'error');
+            } finally {
+                hideLoading();
+            }
+        }
+
+        function subscribeToChanges() {
+            if (!supabaseClient) return;
+            if (realtimeChannel) realtimeChannel.unsubscribe();
+
+            realtimeChannel = supabaseClient
+                .channel('public:spa_data')
+                .on('postgres_changes', { event: '*', schema: 'public', table: 'spa_data' }, payload => {
+                    if (!payload.new) return;
+                    const { key, value, updated_at } = payload.new;
+                    const localUpdated = localStorage.getItem('lb_sync_time_' + key);
+                    
+                    if (!localUpdated || new Date(updated_at) > new Date(localUpdated)) {
+                        localStorage.setItem('lb_' + key, JSON.stringify(value));
+                        localStorage.setItem('lb_sync_time_' + key, updated_at);
+                        
+                        const activePage = document.querySelector('.nav-item.active');
+                        if (activePage) go(activePage.dataset.page);
+                        toast(`Đồng bộ dữ liệu [${translateKey(key)}] từ máy khác!`);
+                    }
+                })
+                .subscribe();
+        }
+
+        function translateKey(key) {
+            const m = { customers: 'Khách hàng', services: 'Dịch vụ', history: 'Lịch sử', sessionLogs: 'Buổi làm việc', appointments: 'Lịch hẹn' };
+            return m[key] || key;
+        }
+
+        function updateCloudStatus(status, message = '') {
+            const el = document.getElementById('cloudStatus');
+            if (!el) return;
+            el.style.display = 'flex';
+            if (status === 'disabled') {
+                el.style.color = '#64748b';
+                el.style.background = '#f1f5f9';
+                el.querySelector('span').textContent = 'Chưa bật Cloud';
+                el.querySelector('i').className = 'fas fa-cloud-slash';
+            } else if (status === 'connecting') {
+                el.style.color = '#d97706';
+                el.style.background = '#fffbeb';
+                el.querySelector('span').textContent = 'Đang kết nối...';
+                el.querySelector('i').className = 'fas fa-sync fa-spin';
+            } else if (status === 'connected') {
+                el.style.color = '#059669';
+                el.style.background = '#ecfdf5';
+                el.querySelector('span').textContent = 'Đã đồng bộ Cloud';
+                el.querySelector('i').className = 'fas fa-cloud';
+            } else if (status === 'error') {
+                el.style.color = '#dc2626';
+                el.style.background = '#fef2f2';
+                el.querySelector('span').textContent = message || 'Lỗi Cloud';
+                el.querySelector('i').className = 'fas fa-exclamation-triangle';
+            }
+        }
+
+        function toggleCloudInputs() {
+            const enabled = document.getElementById('cloudEnabled').value === 'true';
+            document.getElementById('cloudInputs').style.display = enabled ? 'block' : 'none';
+        }
+
+        function openCloudModal() {
+            const enabled = localStorage.getItem('lb_cloud_enabled') === 'true';
+            document.getElementById('cloudEnabled').value = enabled ? 'true' : 'false';
+            document.getElementById('supabaseUrl').value = localStorage.getItem('lb_supabase_url') || '';
+            document.getElementById('supabaseKey').value = localStorage.getItem('lb_supabase_key') || '';
+            toggleCloudInputs();
+            openM('cloudModal');
+        }
+
+        async function saveCloudConfig() {
+            const enabled = document.getElementById('cloudEnabled').value === 'true';
+            const url = document.getElementById('supabaseUrl').value.trim();
+            const key = document.getElementById('supabaseKey').value.trim();
+            
+            if (enabled && (!url || !key)) {
+                toast('Vui lòng nhập đầy đủ URL và Anon Key!', 'error');
+                return;
+            }
+            
+            localStorage.setItem('lb_cloud_enabled', enabled ? 'true' : 'false');
+            localStorage.setItem('lb_supabase_url', url);
+            localStorage.setItem('lb_supabase_key', key);
+            closeM('cloudModal');
+            
+            if (enabled) {
+                showLoading();
+                try {
+                    if (typeof supabase === 'undefined') {
+                        throw new Error('Thư viện Supabase chưa được tải. Vui lòng kiểm tra kết nối mạng!');
+                    }
+                    supabaseClient = supabase.createClient(url, key);
+                    const { data, error } = await supabaseClient.from('spa_data').select('*');
+                    if (error) throw error;
+                    
+                    if (data.length === 0) {
+                        await syncUpAll();
+                    } else {
+                        hideLoading();
+                        const confirmMsg = `Đã kết nối Cloud thành công!\n\nTrên Cloud ĐÃ CÓ dữ liệu từ trước.\n- Nhấn OK (Đồng ý) để tải dữ liệu từ Cloud về máy này (ghi đè dữ liệu máy này).\n- Nhấn Cancel (Hủy) để tải dữ liệu máy này lên Cloud (ghi đè dữ liệu trên Cloud).`;
+                        if (confirm(confirmMsg)) {
+                            showLoading();
+                            await syncDownAll();
+                            hideLoading();
+                            toast('Đã tải dữ liệu từ Cloud về máy này thành công!');
+                        } else {
+                            await syncUpAll();
+                        }
+                    }
+                    updateCloudStatus('connected');
+                    subscribeToChanges();
+                } catch (e) {
+                    hideLoading();
+                    console.error(e);
+                    toast('Kết nối thất bại: ' + (e.message || 'Sai URL/Key hoặc chưa chạy SQL tạo bảng!'), 'error');
+                    updateCloudStatus('error', 'Lỗi kết nối');
+                }
+            } else {
+                supabaseClient = null;
+                if (realtimeChannel) {
+                    realtimeChannel.unsubscribe();
+                    realtimeChannel = null;
+                }
+                updateCloudStatus('disabled');
+                toast('Đã tắt đồng bộ Cloud.');
+            }
+        }
+
+        function genId(arr) { if (!arr || arr.length === 0) return 1; return Math.max(...arr.map(x => x.id || 0)) + 1; }
         function fmt(n) { if (n === null || n === undefined) return '0₫'; return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(n); }
         function dmy(s) { if (!s) return '--/--/----'; try { return new Date(s).toLocaleDateString('vi-VN', { day: 2, month: 2, year: 'numeric' }); } catch (e) { return s; } }
         function today() { return new Date().toISOString().split('T')[0]; }
@@ -614,6 +875,125 @@
         function toast(msg, type) { const a = document.getElementById('toastArea'); const t = document.createElement('div'); t.className = 'toast' + (type === 'error' ? ' err' : ''); t.innerHTML = '<i class="fas ' + (type === 'error' ? 'fa-times-circle' : 'fa-check-circle') + '" style="color:' + (type === 'error' ? '#dc2626' : '#059669') + ';margin-right:8px"></i>' + msg; a.appendChild(t); setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 300) }, 3000); }
         function openM(id) { document.getElementById(id).classList.add('active'); }
         function closeM(id) { document.getElementById(id).classList.remove('active'); }
+        function toggleSidebar() { document.getElementById('sidebar').classList.toggle('open'); }
+
+        // === SESSION LOG FUNCTIONS ===
+        function getSessionLogs(serviceId) {
+            let logs = load('sessionLogs');
+            if (serviceId) {
+                logs = logs.filter(l => l.serviceId === serviceId);
+            }
+            return logs.sort((a, b) => b.date > a.date ? 1 : -1);
+        }
+
+        function getSessionLogsByCustomer(customerId) {
+            let logs = load('sessionLogs');
+            return logs.filter(l => l.customerId === customerId).sort((a, b) => b.date > a.date ? 1 : -1);
+        }
+
+        function addSession(serviceId, staff, date, note) {
+            const sv = load('services').find(x => x.id === serviceId);
+            if (!sv) { toast('Không tìm thấy dịch vụ!', 'error'); return false; }
+            if (sv.doneSessions >= sv.totalSessions) { toast('Dịch vụ đã hoàn thành đủ buổi!', 'error'); return false; }
+
+            const c = load('customers').find(x => x.id === sv.customerId);
+            const logs = load('sessionLogs');
+            const log = {
+                id: genId(logs),
+                serviceId: serviceId,
+                customerId: sv.customerId,
+                customerName: c ? c.name : 'N/A',
+                serviceName: sv.name,
+                date: date || today(),
+                staff: staff || sv.staff || 'Chưa có',
+                note: note || '',
+                createdAt: now()
+            };
+            logs.push(log);
+            save('sessionLogs', logs);
+
+            // Increment doneSessions
+            const svList = load('services');
+            const idx = svList.findIndex(x => x.id === serviceId);
+            if (idx >= 0) {
+                svList[idx].doneSessions = (svList[idx].doneSessions || 0) + 1;
+                // Auto complete if done
+                if (svList[idx].doneSessions >= svList[idx].totalSessions) {
+                    svList[idx].status = 'Hoàn thành';
+                }
+                save('services', svList);
+            }
+
+            // Add history entry
+            const h = load('history');
+            h.push({
+                id: genId(h),
+                timestamp: now(),
+                type: 'session',
+                customerId: sv.customerId,
+                customerName: c ? c.name : 'N/A',
+                action: `Hoàn thành buổi ${sv.doneSessions}/${sv.totalSessions}: ${sv.name}`,
+                details: `NV: ${staff || sv.staff || 'Chưa có'} - Ngày: ${date || today()}`,
+                updatedBy: staff || 'Admin'
+            });
+            save('history', h);
+
+            toast(`Đã ghi nhận buổi ${sv.doneSessions}/${sv.totalSessions} - ${sv.name}`);
+            return true;
+        }
+
+        function deleteSession(logId) {
+            const logs = load('sessionLogs');
+            const log = logs.find(x => x.id === logId);
+            if (!log) { toast('Không tìm thấy!', 'error'); return; }
+
+            // Decrement doneSessions
+            const svList = load('services');
+            const svIdx = svList.findIndex(x => x.id === log.serviceId);
+            if (svIdx >= 0) {
+                svList[svIdx].doneSessions = Math.max(0, (svList[svIdx].doneSessions || 0) - 1);
+                if (svList[svIdx].status === 'Hoàn thành' && svList[svIdx].doneSessions < svList[svIdx].totalSessions) {
+                    svList[svIdx].status = 'Đang làm';
+                }
+                save('services', svList);
+            }
+
+            save('sessionLogs', logs.filter(l => l.id !== logId));
+            toast('Đã xóa buổi ghi nhận');
+        }
+
+        // === SHOW SESSION HISTORY MODAL ===
+        function showSessionHistory(serviceId) {
+            const logs = getSessionLogs(serviceId);
+            const sv = load('services').find(x => x.id === serviceId);
+            if (!sv) { toast('Không tìm thấy dịch vụ!', 'error'); return; }
+
+            const html = `
+                <div style="margin-bottom:12px">
+                    <strong>${sv.name}</strong> - ${sv.doneSessions}/${sv.totalSessions} buổi
+                    <span style="color:#94a3b8;font-size:0.85rem;margin-left:8px">(${sv.staff || 'Chưa có NV'})</span>
+                </div>
+                ${logs.length === 0
+                    ? '<div style="text-align:center;padding:20px;color:#94a3b8">Chưa có buổi nào được ghi nhận</div>'
+                    : logs.map(l => `
+                        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #f1f5f9">
+                            <div>
+                                <div><strong>Buổi #${logs.indexOf(l) + 1}</strong></div>
+                                <div style="font-size:0.82rem;color:#94a3b8">
+                                    <i class="fas fa-calendar"></i> ${dmy(l.date)} 
+                                    <i class="fas fa-user" style="margin-left:8px"></i> ${l.staff}
+                                    ${l.note ? `<br><i class="fas fa-comment" style="margin-left:0"></i> ${l.note}` : ''}
+                                </div>
+                            </div>
+                            <button class="btn" style="padding:4px 8px;background:#fef2f2;color:#dc2626;font-size:0.8rem" onclick="deleteSession(${l.id});showSessionHistory(${serviceId})">
+                                <i class="fas fa-trash"></i>
+                            </button>
+                        </div>
+                    `).join('')
+                }
+            `;
+            showModal(`Lịch sử buổi - ${sv.name}`, html);
+        }
 
         // === INIT DATA ===
         if (!localStorage.getItem('lb_inited')) {
@@ -639,6 +1019,27 @@
                 { id: 2, timestamp: '2026-01-15T00:00:00Z', type: 'add', customerId: 2, customerName: 'Trần Thị Mai', action: 'Thêm KH mẫu', details: '0909876543', updatedBy: 'Hệ thống' },
                 { id: 3, timestamp: '2026-01-10T00:00:00Z', type: 'add', customerId: 1, customerName: 'Nguyễn Thị Hương', action: 'Thêm DV: Massage Body', details: '10 buổi - 5.000.000₫', updatedBy: 'Hệ thống' }
             ];
+            // Sample session logs for existing data
+            const sessionLogs = [];
+            // Generate session logs for services that have doneSessions > 0
+            services.forEach(sv => {
+                const c = customers.find(x => x.id === sv.customerId);
+                for (let i = 0; i < sv.doneSessions; i++) {
+                    const d = new Date(sv.startDate);
+                    d.setDate(d.getDate() + i * 7); // Add 7 days per session
+                    sessionLogs.push({
+                        id: sessionLogs.length + 1,
+                        serviceId: sv.id,
+                        customerId: sv.customerId,
+                        customerName: c ? c.name : 'N/A',
+                        serviceName: sv.name,
+                        date: d.toISOString().split('T')[0],
+                        staff: sv.staff || 'Nhân viên',
+                        note: '',
+                        createdAt: d.toISOString()
+                    });
+                }
+            });
             const appointments = [
                 { id: 1, customerId: 1, customerName: 'Nguyễn Thị Hương', date: '2026-05-18', time: '09:00', service: 'Massage Body', note: 'Buổi 8', status: 'scheduled' },
                 { id: 2, customerId: 2, customerName: 'Trần Thị Mai', date: '2026-05-18', time: '14:30', service: 'Tắm trắng', note: '', status: 'scheduled' },
@@ -648,25 +1049,237 @@
             save('customers', customers);
             save('services', services);
             save('history', history);
+            save('sessionLogs', sessionLogs);
             save('appointments', appointments);
             localStorage.setItem('lb_inited', '1');
         }
 
+        // === EMPLOYEE COLOR MAP ===
+        const employeeColors = {
+            'Minh Anh': '#2563eb',
+            'Ngọc Hà': '#059669',
+            'Thu Hà': '#d97706',
+            'BS Tuấn': '#7c3aed'
+        };
+        function getEmployeeColor(name) {
+            if (employeeColors[name]) return employeeColors[name];
+            // Generate consistent color from name
+            let hash = 0;
+            for (let i = 0; i < name.length; i++) {
+                hash = name.charCodeAt(i) + ((hash << 5) - hash);
+            }
+            const hue = Math.abs(hash) % 360;
+            return `hsl(${hue}, 65%, 50%)`;
+        }
+
         // === APP LOGIC ===
+        const pageTitles = {
+            dashboard: ['Tổng quan', 'Labonita Beauty'],
+            customers: ['Khách hàng', 'Quản lý KH'],
+            services: ['Dịch vụ', 'Quản lý DV'],
+            employees: ['Nhân viên', 'Báo cáo theo nhân viên'],
+            history: ['Lịch sử', 'Thay đổi'],
+            appointments: ['Lịch hẹn', 'Quản lý hẹn']
+        };
+
         function go(page) {
             document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.page === page));
-            document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-            const el = document.getElementById('page-' + page);
-            if (el) el.classList.add('active');
-            const titles = { dashboard: ['Tổng quan', 'Labonita Beauty'], customers: ['Khách hàng', 'Quản lý KH'], services: ['Dịch vụ', 'Quản lý DV'], history: ['Lịch sử', 'Thay đổi'], appointments: ['Lịch hẹn', 'Quản lý hẹn'] };
-            const t = titles[page] || titles.dashboard;
+            const t = pageTitles[page] || pageTitles.dashboard;
             document.getElementById('pgTitle').textContent = t[0];
             document.getElementById('pgSub').textContent = t[1];
+            document.title = 'Labonita Beauty - ' + t[0];
+
+            // Đóng sidebar trên mobile
+            if (window.innerWidth <= 768) {
+                document.getElementById('sidebar').classList.remove('open');
+            }
+
             if (page === 'dashboard') renderDashboard();
             else if (page === 'customers') renderCusFull();
             else if (page === 'services') renderServices();
+            else if (page === 'employees') renderEmployees();
             else if (page === 'history') renderHistory();
             else if (page === 'appointments') renderAppointments();
+        }
+
+        // === EMPLOYEE REPORT PAGE ===
+        function getEmployeeReport() {
+            const logs = load('sessionLogs');
+            const sv = load('services');
+            const svMap = {};
+            sv.forEach(s => svMap[s.id] = s);
+
+            // staff -> serviceName -> count
+            const report = {};
+            logs.forEach(l => {
+                if (!report[l.staff]) report[l.staff] = {};
+                if (!report[l.staff][l.serviceName]) report[l.staff][l.serviceName] = 0;
+                report[l.staff][l.serviceName]++;
+            });
+
+            return report;
+        }
+
+        function renderEmployees() {
+            const report = getEmployeeReport();
+            const staffNames = Object.keys(report).sort();
+            const c = load('customers');
+            document.getElementById('cCount').textContent = c.length;
+
+            document.getElementById('pageContent').innerHTML = `
+    <div class="page active" id="page-employees">
+        <div class="stats">
+            <div class="stat"><div class="stat-icon" style="background:#eff6ff;color:#2563eb"><i class="fas fa-user-tie"></i></div><div><div class="stat-num">${staffNames.length}</div><div class="stat-label">Nhân viên</div></div></div>
+            <div class="stat"><div class="stat-icon" style="background:#ecfdf5;color:#059669"><i class="fas fa-check-circle"></i></div><div><div class="stat-num">${load('sessionLogs').length}</div><div class="stat-label">Tổng buổi đã làm</div></div></div>
+            <div class="stat"><div class="stat-icon" style="background:#fffbeb;color:#d97706"><i class="fas fa-concierge-bell"></i></div><div><div class="stat-num">${load('services').filter(s => s.status === 'Đang làm').length}</div><div class="stat-label">DV đang thực hiện</div></div></div>
+            <div class="stat"><div class="stat-icon" style="background:#fef2f2;color:#dc2626"><i class="fas fa-coins"></i></div><div><div class="stat-num">${fmt(load('services').reduce((sum, s) => sum + (s.paid || 0), 0))}</div><div class="stat-label">Tổng doanh thu</div></div></div>
+        </div>
+        ${staffNames.length === 0 ? '<div class="card"><div class="card-body"><div style="text-align:center;padding:40px;color:#94a3b8"><i class="fas fa-user-tie" style="font-size:2rem;display:block;margin-bottom:8px"></i>Chưa có dữ liệu nhân viên</div></div></div>' :
+                    staffNames.map(name => {
+                        const services = report[name];
+                        const totalBuoi = Object.values(services).reduce((a, b) => a + b, 0);
+                        const serviceList = Object.keys(services);
+                        const otherServices = serviceList.length > 3 ? serviceList.slice(3) : [];
+                        const topServices = serviceList.slice(0, 3);
+                        return `
+        <div class="card">
+            <div class="card-header">
+                <h3>
+                    <span style="display:inline-block;width:12px;height:12px;border-radius:50%;background:${getEmployeeColor(name)};margin-right:8px"></span>
+                    ${name}
+                    <span class="badge" style="margin-left:8px">${totalBuoi} buổi</span>
+                </h3>
+                <button class="btn btn-outline" style="padding:4px 12px;font-size:0.8rem" onclick="showEmployeeDetail('${name}')">
+                    <i class="fas fa-eye"></i> Chi tiết
+                </button>
+            </div>
+            <div class="card-body">
+                <table>
+                    <thead><tr><th>Dịch vụ</th><th>Số buổi</th></tr></thead>
+                    <tbody>
+                        ${topServices.map(svc => `
+                            <tr><td>${svc}</td><td><strong>${services[svc]}</strong></td></tr>
+                        `).join('')}
+                        ${otherServices.length > 0 ? `<tr><td colspan="2" style="text-align:center;color:#94a3b8;font-size:0.82rem">...và ${otherServices.length} dịch vụ khác (<a href="#" onclick="showEmployeeDetail('${name}');return false">xem chi tiết</a>)</td></tr>` : ''}
+                    </tbody>
+                </table>
+            </div>
+        </div>`}).join('')}
+    </div>`;
+        }
+
+        function showEmployeeDetail(staffName, showAll = false) {
+            const logs = load('sessionLogs').filter(l => l.staff === staffName).sort((a, b) => b.date > a.date ? 1 : -1);
+            const services = {};
+            logs.forEach(l => {
+                if (!services[l.serviceName]) services[l.serviceName] = 0;
+                services[l.serviceName]++;
+            });
+            const totalBuoi = logs.length;
+            const customers = {};
+            logs.forEach(l => {
+                if (!customers[l.customerName]) customers[l.customerName] = 0;
+                customers[l.customerName]++;
+            });
+
+            const displayedLogs = showAll ? logs : logs.slice(0, 20);
+
+            const html = `
+                <div style="margin-bottom:16px">
+                    <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
+                        <span style="display:inline-block;width:16px;height:16px;border-radius:50%;background:${getEmployeeColor(staffName)}"></span>
+                        <span style="font-size:1.2rem;font-weight:700">${staffName}</span>
+                        <span class="badge">${totalBuoi} buổi</span>
+                    </div>
+                    <div class="card" style="margin-bottom:12px">
+                        <div class="card-header"><h3><i class="fas fa-concierge-bell"></i> Dịch vụ đã thực hiện</h3></div>
+                        <div class="card-body">
+                            <table style="width:100%">
+                                <thead><tr><th>Dịch vụ</th><th>Số buổi</th></tr></thead>
+                                <tbody>
+                                    ${Object.keys(services).sort((a, b) => services[b] - services[a]).map(svc => `
+                                        <tr><td>${svc}</td><td><strong>${services[svc]}</strong></td></tr>
+                                    `).join('')}
+                                    <tr style="background:#f8fafc;font-weight:700">
+                                        <td>Tổng cộng</td><td>${totalBuoi} buổi</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <div class="card" style="margin-bottom:12px">
+                        <div class="card-header"><h3><i class="fas fa-users"></i> Khách hàng đã phục vụ</h3></div>
+                        <div class="card-body">
+                            <table style="width:100%">
+                                <thead><tr><th>Khách hàng</th><th>Số buổi</th></tr></thead>
+                                <tbody>
+                                    ${Object.keys(customers).sort((a, b) => customers[b] - customers[a]).map(cus => `
+                                        <tr><td>${cus}</td><td><strong>${customers[cus]}</strong> buổi</td></tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                    ${logs.length > 0 ? `
+                    <div class="card">
+                        <div class="card-header"><h3><i class="fas fa-history"></i> Lịch sử các buổi ${showAll ? 'đã làm' : 'gần đây'}</h3></div>
+                        <div class="card-body">
+                            ${displayedLogs.map(l => `
+                                <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #f1f5f9;font-size:0.85rem">
+                                    <span>${l.serviceName}</span>
+                                    <span style="color:#94a3b8">${l.customerName} - ${dmy(l.date)}</span>
+                                </div>
+                            `).join('')}
+                            ${showAll 
+                                ? (totalBuoi > 20 ? `<div style="text-align:center;padding:8px;font-size:0.82rem"><a href="#" style="color:#2563eb;text-decoration:none" onclick="showEmployeeDetail('${staffName}', false);return false">Thu gọn (Hiển thị 20 buổi)</a></div>` : '')
+                                : (totalBuoi > 20 ? `<div style="text-align:center;padding:8px;color:#94a3b8;font-size:0.82rem">...hiển thị 20 buổi gần nhất. <a href="#" style="color:#2563eb;text-decoration:none;font-weight:600" onclick="showEmployeeDetail('${staffName}', true);return false">Xem tất cả (${totalBuoi} buổi)</a></div>` : '')
+                            }
+                        </div>
+                    </div>` : ''}
+                </div>
+            `;
+            showModal(`Báo cáo nhân viên: ${staffName}`, html);
+        }
+
+        // === DASHBOARD EMPLOYEE STATS ===
+        function renderEmployeeStats() {
+            const report = getEmployeeReport();
+            const staffNames = Object.keys(report).sort();
+            if (staffNames.length === 0) return '';
+
+            const totalBuoi = load('sessionLogs').length;
+
+            return `
+        <div class="card">
+            <div class="card-header">
+                <h3><i class="fas fa-user-tie"></i> Nhân viên</h3>
+                <a href="#" onclick="go('employees');return false" style="font-size:0.82rem;color:#2563eb">Xem chi tiết →</a>
+            </div>
+            <div class="card-body">
+                <table>
+                    <thead><tr><th>Nhân viên</th><th>Số buổi</th><th>%</th><th>Dịch vụ</th></tr></thead>
+                    <tbody>
+                        ${staffNames.map(name => {
+                const services = report[name];
+                const buoi = Object.values(services).reduce((a, b) => a + b, 0);
+                const pct = totalBuoi > 0 ? ((buoi / totalBuoi) * 100).toFixed(0) : 0;
+                const svcList = Object.keys(services);
+                return `<tr onclick="showEmployeeDetail('${name}')" style="cursor:pointer">
+                                <td>
+                                    <div style="display:flex;align-items:center;gap:8px">
+                                        <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${getEmployeeColor(name)}"></span>
+                                        <strong>${name}</strong>
+                                    </div>
+                                </td>
+                                <td><strong>${buoi}</strong></td>
+                                <td><span class="badge">${pct}%</span></td>
+                                <td style="font-size:0.82rem;color:#94a3b8">${svcList.slice(0, 2).join(', ')}${svcList.length > 2 ? '...' : ''}</td>
+                            </tr>`;
+            }).join('')}
+                    </tbody>
+                </table>
+            </div>
+        </div>`;
         }
 
         function renderDashboard() {
@@ -689,9 +1302,10 @@
         <div class="grid-2">
             <div class="card"><div class="card-header"><h3><i class="fas fa-chart-line"></i> Biểu đồ doanh thu</h3></div><div class="card-body"><canvas id="chart" height="200"></canvas></div></div>
         <div class="card"><div class="card-header"><h3><i class="fas fa-bell"></i> Thông báo</h3></div><div class="card-body">${nearEnd.length === 0 ? '<div style="text-align:center;padding:20px;color:#94a3b8">✅ Không có thông báo</div>' : nearEnd.map(n => '<div style="display:flex;gap:10px;padding:8px"><div style="width:34px;height:34px;border-radius:50%;background:#fffbeb;display:flex;align-items:center;justify-content:center;color:#d97706"><i class="fas fa-clock"></i></div><div><div style="font-weight:600">Sắp hết buổi</div><div style="font-size:0.8rem;color:#475569">' + n.customerName + ' - ' + n.name + ': còn ' + n.remaining + ' buổi</div></div></div>').join('')}</div></div>
-        <div class="card" style="margin-bottom:24px"><div class="card-header"><h3><i class="fas fa-database"></i> Dữ liệu</h3></div><div class="card-body" style="display:flex;gap:12px;flex-wrap:wrap"><button class="btn btn-primary" onclick="backupData()"><i class="fas fa-download"></i> Sao lưu</button><button class="btn btn-outline" onclick="restoreData()"><i class="fas fa-upload"></i> Khôi phục</button></div></div>
+        <div class="card" style="margin-bottom:24px"><div class="card-header"><h3><i class="fas fa-database"></i> Dữ liệu</h3></div><div class="card-body" style="display:flex;gap:12px;flex-wrap:wrap"><button class="btn btn-primary" onclick="backupData()"><i class="fas fa-download"></i> Sao lưu</button><button class="btn btn-outline" onclick="restoreData()"><i class="fas fa-upload"></i> Khôi phục</button><button class="btn btn-outline" style="border-color:#2563eb;color:#2563eb" onclick="openCloudModal()"><i class="fas fa-cloud"></i> Đồng bộ Cloud</button></div></div>
         </div>
-        <div class="card"><div class="card-header"><h3><i class="fas fa-clock"></i> Khách sắp hết buổi</h3></div><div class="card-body"><table><thead><tr><th>KH</th><th>DV</th><th>Đã làm</th><th>Còn</th><th>NV</th><th></th></tr></thead><tbody>${nearEnd.length === 0 ? '<tr><td colspan="6" style="padding:20px;text-align:center;color:#94a3b8">Không có</td></tr>' : nearEnd.map(s => `<tr><td><div class="name-cell"><div class="av-sm">${s.customerName ? s.customerName[0] : '?'}</div><div class="name">${s.customerName}</div></div></td><td>${s.name}</td><td>${s.doneSessions}/${s.totalSessions}</td><td><span class="status status-green">${s.remaining} buổi</span></td><td>${s.staff || '---'}</td><td><button class="btn btn-outline" style="padding:3px 8px;font-size:0.8rem" onclick="editSvc(${s.id})"><i class="fas fa-edit"></i></button></td></tr>`).join('')}</tbody></table></div></div>
+        <div class="card"><div class="card-header"><h3><i class="fas fa-clock"></i> Khách sắp hết buổi</h3></div><div class="card-body"><table><thead><tr><th>KH</th><th>DV</th><th>Đã làm</th><th>Còn</th><th>NV</th><th></th></tr></thead><tbody>${nearEnd.length === 0 ? '<tr><td colspan="6" style="padding:20px;text-align:center;color:#94a3b8">Không có</td></tr>' : nearEnd.map(s => `<tr><td><div class="name-cell"><div class="av-sm">${s.customerName ? s.customerName[0] : '?'}</div><div class="name">${s.customerName}</div></div></td><td>${s.name}</td><td>${s.doneSessions}/${s.totalSessions}</td><td><span class="status status-green">${s.remaining} buổi</span></td><td>${s.staff || '---'}</td><td><button class="btn" style="padding:4px 8px;background:#e8f5e9;color:#2e7d32;font-size:0.8rem" onclick="openCompleteSession(${s.id})"><i class="fas fa-check"></i> Hoàn thành</button> <button class="btn btn-outline" style="padding:4px 8px;font-size:0.8rem" onclick="editSvc(${s.id})"><i class="fas fa-edit"></i></button></td></tr>`).join('')}</tbody></table></div></div>
+        ${renderEmployeeStats()}
     </div>`;
 
             // Chart
@@ -729,17 +1343,15 @@
             c.sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name, 'vi') : sort === 'oldest' ? new Date(a.createdAt) - new Date(b.createdAt) : new Date(b.createdAt) - new Date(a.createdAt));
             document.getElementById('cCount').textContent = load('customers').length;
 
-            // Only update table body + badge, NOT the whole page
             const badge = document.getElementById('cusBadge');
             if (badge) badge.textContent = c.length + ' KH';
             const tbody = document.getElementById('cusTbody');
             if (tbody) {
-                tbody.innerHTML = c.length === 0 ? '<tr><td colspan="7" style="padding:20px;text-align:center;color:#94a3b8">Không có KH</td></tr>' : c.map(x => `<tr><td><div class="name-cell"><div class="av-sm">${x.name[0]}</div><div><div class="name">${x.name}</div><div class="phone">${x.phone}</div></div></td><td>${x.phone}</td><td>${dmy(x.dob)}</td><td>${x.gender || '---'}</td><td>${svCount[x.id] ? `<span class="badge">${svCount[x.id]} DV</span>` : '---'}</td><td>${debtMap[x.id] > 0 ? `<span class="status status-red">${fmt(debtMap[x.id])}</span>` : '---'}</td><td><button class="btn" style="padding:4px 8px;background:#eff6ff;color:#2563eb" onclick="editCus(${x.id})"><i class="fas fa-edit"></i></button> <button class="btn" style="padding:4px 8px;background:#fef2f2;color:#dc2626" onclick="delCus(${x.id})"><i class="fas fa-trash"></i></button></td></tr>`).join('');
+                tbody.innerHTML = c.length === 0 ? '<tr><td colspan="7" style="padding:20px;text-align:center;color:#94a3b8">Không có KH</td></tr>' : c.map(x => `<tr><td><div class="name-cell"><div class="av-sm">${x.name[0]}</div><div><div class="name">${x.name}</div><div class="phone">${x.phone}</div></div></td><td>${x.phone}</td><td>${dmy(x.dob)}</td><td>${x.gender || '---'}</td><td>${svCount[x.id] ? `<span class="badge">${svCount[x.id]} DV</span>` : '---'}</td><td>${debtMap[x.id] > 0 ? `<span class="status status-red">${fmt(debtMap[x.id])}</span>` : '---'}</td><td><button class="btn" style="padding:4px 8px;background:#e8f5e9;color:#2e7d32" onclick="viewCus(${x.id})" title="Xem"><i class="fas fa-eye"></i></button> <button class="btn" style="padding:4px 8px;background:#eff6ff;color:#2563eb" onclick="editCus(${x.id})"><i class="fas fa-edit"></i></button> <button class="btn" style="padding:4px 8px;background:#fef2f2;color:#dc2626" onclick="delCus(${x.id})"><i class="fas fa-trash"></i></button></td></tr>`).join('');
             }
         }
 
         function renderCusFull() {
-            // First time only - render the full page structure
             let c = load('customers');
             const sv = load('services');
             const debtMap = {}, svCount = {};
@@ -753,13 +1365,139 @@
             <div class="form-group"><label>Giới tính</label><select class="form-control" id="fCusGender" onchange="filterCus()"><option value="">Tất cả</option><option>Nam</option><option>Nữ</option></select></div>
             <div class="form-group"><label>Sắp xếp</label><select class="form-control" id="fCusSort" onchange="filterCus()"><option value="newest">Mới</option><option value="oldest">Cũ</option><option value="name">A-Z</option></select></div>
         </div></div></div>
-        <div class="card"><div class="card-header"><h3><i class="fas fa-list"></i> Danh sách</h3><span class="badge" id="cusBadge">${c.length} KH</span></div><div class="card-body"><table><thead><tr><th>Tên</th><th>SĐT</th><th>Ngày sinh</th><th>GT</th><th>DV</th><th>Nợ</th><th></th></tr></thead><tbody id="cusTbody">${c.length === 0 ? '<tr><td colspan="7" style="padding:20px;text-align:center;color:#94a3b8">Không có KH</td></tr>' : c.map(x => `<tr><td><div class="name-cell"><div class="av-sm">${x.name[0]}</div><div><div class="name">${x.name}</div><div class="phone">${x.phone}</div></div></td><td>${x.phone}</td><td>${dmy(x.dob)}</td><td>${x.gender || '---'}</td><td>${svCount[x.id] ? `<span class="badge">${svCount[x.id]} DV</span>` : '---'}</td><td>${debtMap[x.id] > 0 ? `<span class="status status-red">${fmt(debtMap[x.id])}</span>` : '---'}</td><td><button class="btn" style="padding:4px 8px;background:#eff6ff;color:#2563eb" onclick="editCus(${x.id})"><i class="fas fa-edit"></i></button> <button class="btn" style="padding:4px 8px;background:#fef2f2;color:#dc2626" onclick="delCus(${x.id})"><i class="fas fa-trash"></i></button></td></tr>`).join('')}</tbody></table></div></div>
+        <div class="card"><div class="card-header"><h3><i class="fas fa-list"></i> Danh sách</h3><span class="badge" id="cusBadge">${c.length} KH</span></div><div class="card-body"><table><thead><tr><th>Tên</th><th>SĐT</th><th>Ngày sinh</th><th>GT</th><th>DV</th><th>Nợ</th><th></th></tr></thead><tbody id="cusTbody">${c.length === 0 ? '<tr><td colspan="7" style="padding:20px;text-align:center;color:#94a3b8">Không có KH</td></tr>' : c.map(x => `<tr><td><div class="name-cell"><div class="av-sm">${x.name[0]}</div><div><div class="name">${x.name}</div><div class="phone">${x.phone}</div></div></td><td>${x.phone}</td><td>${dmy(x.dob)}</td><td>${x.gender || '---'}</td><td>${svCount[x.id] ? `<span class="badge">${svCount[x.id]} DV</span>` : '---'}</td><td>${debtMap[x.id] > 0 ? `<span class="status status-red">${fmt(debtMap[x.id])}</span>` : '---'}</td><td><button class="btn" style="padding:4px 8px;background:#e8f5e9;color:#2e7d32" onclick="viewCus(${x.id})" title="Xem"><i class="fas fa-eye"></i></button> <button class="btn" style="padding:4px 8px;background:#eff6ff;color:#2563eb" onclick="editCus(${x.id})"><i class="fas fa-edit"></i></button> <button class="btn" style="padding:4px 8px;background:#fef2f2;color:#dc2626" onclick="delCus(${x.id})"><i class="fas fa-trash"></i></button></td></tr>`).join('')}</tbody></table></div></div>
     </div>`;
         }
 
         function filterCus() {
-            // Only update table body, not the whole page - preserves input focus
             renderCustomers();
+        }
+
+        // === XEM CHI TIẾT KH ===
+        function viewCus(id) {
+            const c = load('customers').find(x => x.id === id);
+            if (!c) { toast('Không tìm thấy!', 'error'); return; }
+            const sv = load('services').filter(s => s.customerId === id);
+            const totalPaid = sv.reduce((s, x) => s + (x.paid || 0), 0);
+            const totalDebt = sv.reduce((s, x) => s + Math.max(0, (x.price || 0) - (x.paid || 0)), 0);
+
+            // Get session logs for this customer
+            const logs = getSessionLogsByCustomer(id);
+            const staffStats = {};
+            logs.forEach(l => {
+                staffStats[l.staff] = (staffStats[l.staff] || 0) + 1;
+            });
+            const staffHtml = Object.keys(staffStats).length === 0 ? '' :
+                Object.keys(staffStats).map(name =>
+                    `<span class="badge" style="margin-right:4px">${name}: ${staffStats[name]} buổi</span>`
+                ).join('');
+
+            const svHtml = sv.length === 0 ? '<div style="color:#94a3b8;padding:8px">Chưa có dịch vụ</div>' :
+                sv.map(x => {
+                    const svLogs = logs.filter(l => l.serviceId === x.id);
+                    const svStaffStats = {};
+                    svLogs.forEach(l => { svStaffStats[l.staff] = (svStaffStats[l.staff] || 0) + 1; });
+                    const svStaffHtml = Object.keys(svStaffStats).map(n => `${n}: ${svStaffStats[n]}buổi`).join(', ');
+                    return `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #f1f5f9;font-size:0.85rem">
+                        <div>
+                            <span>${x.name} (${x.doneSessions}/${x.totalSessions} buổi)</span>
+                            <div style="font-size:0.78rem;color:#94a3b8;margin-top:2px">
+                                ${svStaffHtml ? `<i class="fas fa-user"></i> ${svStaffHtml}` : ''}
+                            </div>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px">
+                            <span style="color:${x.price - x.paid > 0 ? '#dc2626' : '#059669'}">${fmt(x.price - x.paid)}</span>
+                            ${x.doneSessions < x.totalSessions ? `<button class="btn" style="padding:3px 6px;background:#e8f5e9;color:#2e7d32;font-size:0.75rem" onclick="closeM('dynamicModal');openCompleteSession(${x.id})"><i class="fas fa-check"></i></button>` : ''}
+                            <button class="btn" style="padding:3px 6px;background:#eff6ff;color:#2563eb;font-size:0.75rem" onclick="showSessionHistory(${x.id})"><i class="fas fa-history"></i></button>
+                        </div>
+                    </div>`;
+                }).join('');
+            const html = `
+                <div style="text-align:center;padding:16px">
+                    <div style="width:64px;height:64px;border-radius:50%;background:#2563eb;color:white;display:flex;align-items:center;justify-content:center;font-size:1.6rem;font-weight:700;margin:0 auto 12px">${c.name[0]}</div>
+                    <div style="font-size:1.1rem;font-weight:700">${c.name}</div>
+                    <div style="color:#94a3b8;font-size:0.85rem">${c.phone}</div>
+                </div>
+                <div style="margin:12px 0;display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:0.88rem">
+                    <div><strong>Ngày sinh:</strong> ${dmy(c.dob)}</div>
+                    <div><strong>Giới tính:</strong> ${c.gender || '---'}</div>
+                    <div style="grid-column:1/-1"><strong>Địa chỉ:</strong> ${c.address || '---'}</div>
+                    <div style="grid-column:1/-1"><strong>Ghi chú:</strong> ${c.note || '---'}</div>
+                    <div><strong>Ngày tạo:</strong> ${dmy(c.createdAt)}</div>
+                    <div><strong>Tổng DV:</strong> ${sv.length}</div>
+                    <div style="color:#059669"><strong>Đã TT:</strong> ${fmt(totalPaid)}</div>
+                    <div style="color:#dc2626"><strong>Còn nợ:</strong> ${fmt(totalDebt)}</div>
+                </div>
+                ${staffHtml ? `<div style="margin:8px 0;display:flex;gap:4px;flex-wrap:wrap;font-size:0.82rem"><strong>NV thực hiện:</strong> ${staffHtml}</div>` : ''}
+                <div style="margin-top:12px">
+                    <div style="font-weight:600;margin-bottom:6px"><i class="fas fa-concierge-bell"></i> Dịch vụ đã mua:</div>
+                    ${svHtml}
+                </div>
+                ${logs.length > 0 ? `
+                <div style="margin-top:16px">
+                    <div style="font-weight:600;margin-bottom:6px"><i class="fas fa-history"></i> Lịch sử các buổi:</div>
+                    ${logs.slice(0, 10).map(l => `
+                        <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #f1f5f9;font-size:0.82rem">
+                            <span>${l.serviceName}</span>
+                            <span style="color:#94a3b8">${dmy(l.date)} - ${l.staff}</span>
+                        </div>
+                    `).join('')}
+                    ${logs.length > 10 ? `<div style="text-align:center;padding:8px;color:#94a3b8;font-size:0.8rem">...và ${logs.length - 10} buổi khác</div>` : ''}
+                </div>` : ''}
+            `;
+            showModal('Thông tin khách hàng', html);
+        }
+
+        // === COMPLETE SESSION MODAL ===
+        function openCompleteSession(serviceId) {
+            const sv = load('services').find(x => x.id === serviceId);
+            if (!sv) { toast('Không tìm thấy dịch vụ!', 'error'); return; }
+            if (sv.doneSessions >= sv.totalSessions) { toast('Dịch vụ đã hoàn thành đủ buổi!', 'warning'); return; }
+            if (sv.status === 'Tạm dừng') { toast('Dịch vụ đang tạm dừng!', 'warning'); return; }
+
+            document.getElementById('csServiceId').value = serviceId;
+            document.getElementById('csServiceInfo').textContent = `${sv.name} - Buổi ${sv.doneSessions + 1}/${sv.totalSessions}`;
+            document.getElementById('csStaff').value = sv.staff || '';
+            document.getElementById('csDate').value = today();
+            document.getElementById('csNote').value = '';
+            openM('completeSessionModal');
+        }
+
+        function saveCompleteSession() {
+            const serviceId = parseInt(document.getElementById('csServiceId').value);
+            const staff = document.getElementById('csStaff').value.trim();
+            const date = document.getElementById('csDate').value;
+            const note = document.getElementById('csNote').value.trim();
+
+            if (!staff) { toast('Nhập tên nhân viên!', 'error'); return; }
+            if (!date) { toast('Chọn ngày thực hiện!', 'error'); return; }
+
+            const success = addSession(serviceId, staff, date, note);
+            if (success) {
+                closeM('completeSessionModal');
+                // Refresh current view
+                const activePage = document.querySelector('.nav-item.active');
+                if (activePage) go(activePage.dataset.page);
+            }
+        }
+
+        function showModal(title, bodyHtml) {
+            const existing = document.getElementById('dynamicModal');
+            if (existing) existing.remove();
+            const m = document.createElement('div');
+            m.id = 'dynamicModal';
+            m.className = 'modal active';
+            m.innerHTML = `
+                <div class="modal-bg" onclick="this.parentElement.remove()"></div>
+                <div class="modal-content" style="max-width:500px">
+                    <div class="modal-header">
+                        <h3>${title}</h3>
+                        <button class="modal-close" onclick="this.closest('.modal').remove()"><i class="fas fa-times"></i></button>
+                    </div>
+                    <div class="modal-body">${bodyHtml}</div>
+                </div>
+            `;
+            document.body.appendChild(m);
         }
 
         function addCus() {
@@ -784,7 +1522,7 @@
         }
         // === VALIDATION HELPERS ===
         function validatePhone(phone) {
-            return /^0\d{9}$/.test(phone); // 10 số, bắt đầu bằng 0
+            return /^0\d{9}$/.test(phone);
         }
         function isPhoneDuplicate(phone, excludeId) {
             const c = load('customers');
@@ -796,20 +1534,20 @@
             const id = parseInt(document.getElementById('cusId').value) || 0;
             const data = { name: document.getElementById('cusName').value, phone: document.getElementById('cusPhone').value, dob: document.getElementById('cusDob').value, gender: document.getElementById('cusGender').value, address: document.getElementById('cusAddr').value, note: document.getElementById('cusNote').value };
             if (!data.name || !data.phone) { toast('Nhập đủ thông tin!', 'error'); return; }
-            // Validate SĐT
             if (!validatePhone(data.phone)) { toast('SĐT không hợp lệ! Phải 10 số, bắt đầu bằng 0', 'error'); return; }
-            // Check trùng SĐT
             if (isPhoneDuplicate(data.phone, id || 0)) { toast('SĐT đã tồn tại trong hệ thống!', 'error'); return; }
             if (id) { const idx = c.findIndex(x => x.id === id); if (idx >= 0) { data.id = id; data.createdAt = c[idx].createdAt; c[idx] = data; } }
             else { data.id = genId(c); data.createdAt = today(); c.push(data); }
             save('customers', c);
-            toast(id ? 'Đã cập nhật!' : 'Đã thêm!');
+            const action = id ? 'Đã cập nhật!' : 'Đã thêm!';
+            toast(action);
             closeM('cusModal');
             renderCustomers();
         }
         function delCus(id) {
             if (!confirm('Xóa KH này? Toàn bộ dịch vụ và lịch hẹn liên quan sẽ bị xóa.')) return;
             let sv = load('services'); sv = sv.filter(x => x.customerId !== id); save('services', sv);
+            let sl = load('sessionLogs'); sl = sl.filter(x => x.customerId !== id); save('sessionLogs', sl);
             let a = load('appointments'); a = a.filter(x => x.customerId !== id); save('appointments', a);
             let c = load('customers'); c = c.filter(x => x.id !== id); save('customers', c);
             toast('Đã xóa!');
@@ -830,6 +1568,7 @@
                 customers: load('customers'),
                 services: load('services'),
                 history: load('history'),
+                sessionLogs: load('sessionLogs'),
                 appointments: load('appointments'),
                 exportDate: new Date().toISOString()
             };
@@ -863,6 +1602,7 @@
                         save('customers', data.customers || []);
                         save('services', data.services || []);
                         save('history', data.history || []);
+                        save('sessionLogs', data.sessionLogs || []);
                         save('appointments', data.appointments || []);
                         hideLoading();
                         toast(`Đã khôi phục ${data.customers.length} KH thành công!`);
@@ -890,7 +1630,7 @@
             <div class="form-group"><label>KH</label><input class="form-control" id="fSvcName" placeholder="Tên KH..." oninput="renderServices()"></div>
             <div class="form-group"><label>Trạng thái</label><select class="form-control" id="fSvcStatus" onchange="renderServices()"><option value="">Tất cả</option><option>Đang làm</option><option>Hoàn thành</option><option>Tạm dừng</option></select></div>
         </div></div></div>
-        <div class="card"><div class="card-body"><table><thead><tr><th>KH</th><th>DV</th><th>Buổi</th><th>Đã làm</th><th>Còn</th><th>Giá</th><th>Đã TT</th><th>Thiếu</th><th>TT</th><th>NV</th><th></th></tr></thead><tbody>${sv.length === 0 ? '<tr><td colspan="11" style="padding:20px;text-align:center;color:#94a3b8">Không có DV</td></tr>' : sv.map(s => `<tr><td><strong>${s.customerName}</strong></td><td>${s.name}</td><td>${s.totalSessions}</td><td>${s.doneSessions}</td><td><span class="status ${s.status === 'Đang làm' ? 'status-green' : s.status === 'Hoàn thành' ? 'status-blue' : 'status-yellow'}">${s.remaining}</span></td><td>${fmt(s.price)}</td><td>${fmt(s.paid)}</td><td>${s.debt > 0 ? `<span class="status status-red">${fmt(s.debt)}</span>` : fmt(0)}</td><td><span class="status ${s.status === 'Đang làm' ? 'status-green' : s.status === 'Hoàn thành' ? 'status-blue' : 'status-yellow'}">${s.status}</span></td><td>${s.staff || '---'}</td><td><button class="btn" style="padding:4px 8px;background:#eff6ff;color:#2563eb" onclick="editSvc(${s.id})"><i class="fas fa-edit"></i></button></td></tr>`).join('')}</tbody></table></div></div>
+        <div class="card"><div class="card-body"><table><thead><tr><th>KH</th><th>DV</th><th>Buổi</th><th>Đã làm</th><th>Còn</th><th>Giá</th><th>Đã TT</th><th>Thiếu</th><th>TT</th><th>NV</th><th></th></tr></thead><tbody>${sv.length === 0 ? '<tr><td colspan="11" style="padding:20px;text-align:center;color:#94a3b8">Không có DV</td></tr>' : sv.map(s => `<tr><td><strong>${s.customerName}</strong></td><td>${s.name}</td><td>${s.totalSessions}</td><td>${s.doneSessions}</td><td><span class="status ${s.status === 'Đang làm' ? 'status-green' : s.status === 'Hoàn thành' ? 'status-blue' : 'status-yellow'}">${s.remaining}</span></td><td>${fmt(s.price)}</td><td>${fmt(s.paid)}</td><td>${s.debt > 0 ? `<span class="status status-red">${fmt(s.debt)}</span>` : fmt(0)}</td><td><span class="status ${s.status === 'Đang làm' ? 'status-green' : s.status === 'Hoàn thành' ? 'status-blue' : 'status-yellow'}">${s.status}</span></td><td>${s.staff || '---'}</td><td>${s.doneSessions < s.totalSessions && s.status !== 'Tạm dừng' ? `<button class="btn" style="padding:4px 8px;background:#e8f5e9;color:#2e7d32;font-size:0.8rem" onclick="openCompleteSession(${s.id})"><i class="fas fa-check"></i></button> ` : ''}<button class="btn" style="padding:4px 8px;background:#eff6ff;color:#2563eb;font-size:0.8rem" onclick="editSvc(${s.id})"><i class="fas fa-edit"></i></button> <button class="btn" style="padding:4px 8px;background:#fef2f2;color:#dc2626;font-size:0.8rem" onclick="delSvc(${s.id})"><i class="fas fa-trash"></i></button> <button class="btn btn-outline" style="padding:4px 8px;font-size:0.8rem" onclick="showSessionHistory(${s.id})"><i class="fas fa-history"></i></button></td></tr>`).join('')}</tbody></table></div></div>
     </div>`;
         }
 
@@ -953,11 +1693,20 @@
                 note: document.getElementById('svNote').value || ''
             };
             if (!data.customerId || !data.name) { toast('Nhập đủ thông tin!', 'error'); return; }
+            if (data.paid > data.price) { toast('Số tiền đã TT không thể lớn hơn tổng giá!', 'error'); return; }
             if (id) { const idx = sv.findIndex(x => x.id === id); if (idx >= 0) { data.id = id; sv[idx] = data; } }
             else { data.id = genId(sv); sv.push(data); }
             save('services', sv);
             toast(id ? 'Đã cập nhật!' : 'Đã thêm!');
             closeM('svcModal');
+            renderServices();
+        }
+
+        function delSvc(id) {
+            if (!confirm('Xóa dịch vụ này?')) return;
+            let sv = load('services'); sv = sv.filter(x => x.id !== id); save('services', sv);
+            let sl = load('sessionLogs'); sl = sl.filter(x => x.serviceId !== id); save('sessionLogs', sl);
+            toast('Đã xóa!');
             renderServices();
         }
 
@@ -1018,6 +1767,7 @@
 
         // === INIT ===
         renderDashboard();
+        initSupabase();
         document.getElementById('searchPhone').addEventListener('input', e => {
             const q = e.target.value.trim();
             if (q.length >= 2) {
@@ -1138,6 +1888,83 @@
                     class="btn btn-primary" onclick="saveApt()">Lưu</button></div>
         </div>
     </div>
+
+    <!-- COMPLETE SESSION MODAL -->
+    <div class="modal" id="completeSessionModal">
+        <div class="modal-bg" onclick="closeM('completeSessionModal')"></div>
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3><i class="fas fa-check-circle" style="color:#059669"></i> Hoàn thành buổi</h3>
+                <button class="modal-close" onclick="closeM('completeSessionModal')"><i
+                        class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="csServiceId">
+                <div style="padding:12px;background:#ecfdf5;border-radius:10px;margin-bottom:16px;text-align:center">
+                    <div style="font-weight:700;font-size:1.1rem;color:#059669" id="csServiceInfo"></div>
+                </div>
+                <div class="form-group">
+                    <label>Nhân viên thực hiện *</label>
+                    <input class="form-control" id="csStaff" placeholder="Tên nhân viên...">
+                </div>
+                <div class="form-group">
+                    <label>Ngày thực hiện *</label>
+                    <input class="form-control" id="csDate" type="date">
+                </div>
+                <div class="form-group">
+                    <label>Ghi chú (nếu có)</label>
+                    <textarea class="form-control" id="csNote" rows="2" placeholder="Ghi chú về buổi này..."></textarea>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-outline" onclick="closeM('completeSessionModal')">Hủy</button>
+                <button class="btn btn-primary" style="background:#059669" onclick="saveCompleteSession()">
+                    <i class="fas fa-check"></i> Xác nhận hoàn thành
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- CLOUD CONFIG MODAL -->
+    <div class="modal" id="cloudModal">
+        <div class="modal-bg" onclick="closeM('cloudModal')"></div>
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3><i class="fas fa-cloud" style="color:#2563eb"></i> Cấu hình Đồng bộ Cloud</h3>
+                <button class="modal-close" onclick="closeM('cloudModal')"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <div style="font-size:0.85rem;color:#64748b;margin-bottom:16px;">
+                    Đồng bộ hóa dữ liệu thời gian thực giữa nhiều máy tính thông qua cơ sở dữ liệu đám mây Supabase.
+                </div>
+                <div class="form-group">
+                    <label>Trạng thái đồng bộ</label>
+                    <select class="form-control" id="cloudEnabled" onchange="toggleCloudInputs()">
+                        <option value="false">Tắt đồng bộ (Lưu cục bộ)</option>
+                        <option value="true">Bật đồng bộ Cloud</option>
+                    </select>
+                </div>
+                <div id="cloudInputs" style="display:none">
+                    <div class="form-group">
+                        <label>Supabase URL *</label>
+                        <input class="form-control" id="supabaseUrl" placeholder="https://xxxx.supabase.co">
+                    </div>
+                    <div class="form-group">
+                        <label>Supabase Anon Key *</label>
+                        <input class="form-control" id="supabaseKey" placeholder="Mã bảo mật công khai (anon key)">
+                    </div>
+                    <div style="font-size:0.78rem;color:#d97706;background:#fffbeb;padding:8px 12px;border-radius:6px;margin-top:12px;border:1px solid #ffeeba">
+                        <i class="fas fa-info-circle"></i> Trước khi kết nối, hãy đảm bảo bạn đã tạo bảng <strong>spa_data</strong> trong Supabase bằng đoạn mã SQL mà tôi cung cấp.
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-outline" onclick="closeM('cloudModal')">Hủy</button>
+                <button class="btn btn-primary" onclick="saveCloudConfig()">Lưu & Kết nối</button>
+            </div>
+        </div>
+    </div>
+
 </body>
 
 </html>
